@@ -1,4 +1,4 @@
-# piMSX
+# PiMSX
 piMSX is a MSX1 emulator developed for the Raspberry Pi Pico (RP2040) using the Arduino IDE environment.
 The project integrates support for the ILI9341 SPI display, game loading from SD card, PS/2 keyboard input, and PWM audio output.
 
