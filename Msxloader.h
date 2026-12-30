@@ -232,6 +232,16 @@ public:
     void debugMapperStatus();
     void debugRAM(uint16_t inizioZ80, uint16_t fineZ80);
 
+    // Una cartuccia da <= 16 KB non decodifica A14/A15: quando il suo slot e'
+    // selezionato in un'altra pagina appare SPECCHIATA. Alcuni giochi (es. 16 KB
+    // Namco) ci contano. Usare quando hasCartAt() e' falso ma lo slot e' quello
+    // della cartuccia.
+    inline uint8_t readCartMirror(uint16_t addr) const {
+        if (!_romCaricata || _mapper != MAPPER_NONE || _romSize == 0 || _romSize > 16384)
+            return 0xFF;
+        return _cartBuffer[addr & 0x3FFF];
+    }
+
     inline bool hasCartAt(uint16_t addr) const {
       if (!_romCaricata) return false;
       return (addr >= _cartBase && addr < _cartBase + _cartSize);

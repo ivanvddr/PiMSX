@@ -13,12 +13,9 @@
  * Vedi la licenza GPLv3 per maggiori dettagli.
  *
  *
- * Layout: definire MSX_LAYOUT_IT o MSX_LAYOUT_US nel file .ino
- * PRIMA di qualsiasi #include, oppure nei build flags.
- *
- * Esempio nel .ino:
- *   #define MSX_LAYOUT_IT
- *   #include "MSXKeyboard.h"
+ * Layout: KB_LAYOUT in PiMSX_config.h (KB_LAYOUT_IT predefinito, oppure KB_LAYOUT_US).
+ *   US: mappatura posizionale verso la matrice MSX International.
+ *   IT: tastiera italiana simbolica (vedi tabella keyMapIT in MSXKeyboard.cpp).
  *
  * Matrice MSX International:
  *        bit7   bit6   bit5   bit4   bit3   bit2   bit1   bit0
@@ -38,10 +35,7 @@
 
 #include <Arduino.h>
 #include "PS2Keyboard.h"
-
-#if !defined(MSX_LAYOUT_IT) && !defined(MSX_LAYOUT_US)
-  #define MSX_LAYOUT_US
-#endif
+#include "PiMSX_config.h"
 
 #define MSX_ROWS 11
 
@@ -91,6 +85,7 @@ private:
     uint8_t      _matrix[MSX_ROWS];
     bool         _extendedCode;
     bool         _breakCode;
+    uint8_t      _pauseSkip = 0;  // byte rimanenti della sequenza Pause (E1 ...)
     bool         _insertMode;     // true = insert, false = overwrite
 
     uint8_t _portC = 0;
@@ -98,7 +93,8 @@ private:
     // Tasti virtuali
     VirtualKey   _vkeys[MAX_VIRTUAL_KEYS];
 
-    void processCode(uint8_t code);
+    // true = e' stato applicato un evento tasto completo (non solo un prefisso)
+    bool processCode(uint8_t code);
     void applyKey(uint8_t ps2code, bool extended, bool pressed);
 
     // Preme un tasto virtuale per VKEY_PRESS_FRAMES frame
@@ -113,9 +109,37 @@ private:
     static const PS2toMSX keyMapUS[];
     static const int      keyMapUSSize;
 
-#ifdef MSX_LAYOUT_IT
-    static const PS2toMSX keyMapIT[];
-    static const int      keyMapITSize;
+#if KB_LAYOUT == KB_LAYOUT_IT
+    // Tastiera italiana simbolica: per ogni tasto, il tasto MSX e lo stato di SHIFT da usare
+    // con nessun modificatore / Shift / AltGr / AltGr+Shift
+    struct MSXSym {
+        uint8_t row;      // 0xFF = nessun tasto MSX
+        uint8_t bit;
+        int8_t  shift;    // 0 = SHIFT MSX rilasciato, 1 = premuto
+    };
+    struct ITKey {
+        uint8_t ps2code;
+        MSXSym  normal, shifted, altgr, altgrShift;
+    };
+    static const ITKey keyMapIT[];
+    static const int   keyMapITSize;
+
+    // Tasti simbolici tenuti premuti (il rilascio libera lo stesso tasto MSX scelto alla pressione)
+    struct HeldSym {
+        uint8_t ps2code;
+        uint8_t row;
+        uint8_t bit;
+        int8_t  shift;
+    };
+    static const int MAX_HELD_SYM = 8;
+    HeldSym _held[MAX_HELD_SYM];
+    uint8_t _heldCount = 0;
+    bool    _shiftL = false;
+    bool    _shiftR = false;
+    bool    _altGr  = false;
+
+    bool applyKeyIT(uint8_t ps2code, bool extended, bool pressed);
+    void refreshShift();
 #endif
 };
 

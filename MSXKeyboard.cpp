@@ -1,5 +1,4 @@
 /*
-/*
  * Questo file fa parte del progetto PiMSX.
  *
  * Copyright (C) 2026 Ivan Vettori
@@ -128,33 +127,149 @@ const int MSXKeyboard::keyMapUSSize =
 
 
 // ============================================================================
-// TABELLA IT — solo le entry che differiscono dalla US
+// TABELLA IT — tastiera italiana simbolica
 // ============================================================================
+// Matrice MSX International (shift): 1! 2@ 3# 4$ 5% 6^ 7& 8* 9( 0) -_ =+ \| [{ ]} ;: '" `~ ,< .> /?
+// Per ogni tasto italiano che differisce dalla US: tasto MSX + SHIFT per normale / Shift /
+// AltGr / AltGr+Shift. Lettere e tasti speciali restano nella tabella US.
+// Non hanno equivalente MSX (tasto ignorato): è é ò ç à ° ù § ì £ €.
 
-#ifdef MSX_LAYOUT_IT
+#if KB_LAYOUT == KB_LAYOUT_IT
 
-const PS2toMSX MSXKeyboard::keyMapIT[] = {
-    // Row 1
-    { 0x4E, false, 1, 2 },  // IT: ' ?  → - MSX
-    { 0x55, false, 1, 3 },  // IT: ì ^  → = MSX
-    { 0x5D, false, 1, 4 },  // IT: ù §  → \ MSX
-    { 0x54, false, 1, 5 },  // IT: è é  → [ MSX
-    { 0x5B, false, 1, 6 },  // IT: + *  → ] MSX
-    { 0x4C, false, 1, 7 },  // IT: ò ç  → ; MSX
+#define K(r, b) { (r), (b), 0 }      // tasto MSX senza SHIFT
+#define S(r, b) { (r), (b), 1 }      // tasto MSX con SHIFT
+#define N       { 0xFF, 0, 0 }       // nessun equivalente
 
-    // Row 2
-    { 0x52, false, 2, 0 },  // IT: à °  → ' MSX
-    { 0x0E, false, 2, 1 },  // IT: \ |  → ` MSX
-    { 0x41, false, 2, 2 },  // IT: ,    → , MSX
-    { 0x49, false, 2, 3 },  // IT: .    → . MSX
-    { 0x4A, false, 2, 4 },  // IT: - _  → / MSX
-    { 0x61, false, 2, 5 },  // IT: < >  → DEAD MSX (tasto extra tra LShift e Z)
+const MSXKeyboard::ITKey MSXKeyboard::keyMapIT[] = {
+    //  PS/2   normale     Shift        AltGr        AltGr+Shift
+    { 0x0E, K(1,4),   S(1,4),   N,        N        },  // \  |
+    { 0x16, K(0,1),   S(0,1),   N,        N        },  // 1  !
+    { 0x1E, K(0,2),   S(2,0),   N,        N        },  // 2  "
+    { 0x26, K(0,3),   N,        N,        N        },  // 3  £
+    { 0x25, K(0,4),   S(0,4),   N,        N        },  // 4  $
+    { 0x2E, K(0,5),   S(0,5),   N,        N        },  // 5  %  (€)
+    { 0x36, K(0,6),   S(0,7),   N,        N        },  // 6  &
+    { 0x3D, K(0,7),   K(2,4),   N,        N        },  // 7  /
+    { 0x3E, K(1,0),   S(1,1),   N,        N        },  // 8  (
+    { 0x46, K(1,1),   S(0,0),   N,        N        },  // 9  )
+    { 0x45, K(0,0),   K(1,3),   N,        N        },  // 0  =
+    { 0x4E, K(2,0),   S(2,4),   K(2,1),   N        },  // '  ?  AltGr: `
+    { 0x55, N,        S(0,6),   S(2,1),   N        },  // ì  ^  AltGr: ~
+    { 0x54, N,        N,        K(1,5),   S(1,5)   },  // è  é  AltGr: [ {
+    { 0x5B, S(1,3),   S(1,0),   K(1,6),   S(1,6)   },  // +  *  AltGr: ] }
+    { 0x4C, N,        N,        S(0,2),   N        },  // ò  ç  AltGr: @
+    { 0x52, N,        N,        S(0,3),   N        },  // à  °  AltGr: #
+    { 0x5D, N,        N,        N,        N        },  // ù  §
+    { 0x61, S(2,2),   S(2,3),   N,        N        },  // <  >
+    { 0x41, K(2,2),   K(1,7),   N,        N        },  // ,  ;
+    { 0x49, K(2,3),   S(1,7),   N,        N        },  // .  :
+    { 0x4A, K(1,2),   S(1,2),   N,        N        },  // -  _
 };
+
+#undef K
+#undef S
+#undef N
 
 const int MSXKeyboard::keyMapITSize =
     sizeof(MSXKeyboard::keyMapIT) / sizeof(MSXKeyboard::keyMapIT[0]);
 
-#endif // MSX_LAYOUT_IT
+// SHIFT MSX (riga 6 bit 0): se un tasto simbolico tenuto premuto impone lo SHIFT vale il
+// suo (l'ultimo premuto), altrimenti quello dei due SHIFT fisici.
+void MSXKeyboard::refreshShift() {
+    int forced = -1;
+    for (int i = 0; i < _heldCount; i++) {
+        forced = _held[i].shift;
+    }
+    const bool down = (forced >= 0) ? (forced != 0) : (_shiftL || _shiftR);
+    if (down) _matrix[6] &= ~0x01;
+    else      _matrix[6] |=  0x01;
+}
+
+// true = tasto gestito dal layout IT (anche se ignorato)
+bool MSXKeyboard::applyKeyIT(uint8_t ps2code, bool extended, bool pressed) {
+    // SHIFT fisici: lo SHIFT MSX lo decide refreshShift()
+    if (!extended && (ps2code == 0x12 || ps2code == 0x59)) {
+        if (ps2code == 0x12) _shiftL = pressed;
+        else                 _shiftR = pressed;
+        refreshShift();
+        return true;
+    }
+    // Shift "finti" (E0 12 / E0 59) che alcune tastiere mandano con i tasti di navigazione
+    if (extended && (ps2code == 0x12 || ps2code == 0x59)) {
+        return true;
+    }
+    // AltGr: solo modificatore (sulla tastiera IT non e' GRAPH)
+    if (extended && ps2code == 0x11) {
+        _altGr = pressed;
+        return true;
+    }
+    if (extended) {
+        return false;
+    }
+
+    const ITKey* entry = nullptr;
+    for (int i = 0; i < keyMapITSize; i++) {
+        if (keyMapIT[i].ps2code == ps2code) {
+            entry = &keyMapIT[i];
+            break;
+        }
+    }
+    if (!entry) {
+        return false;                       // lettere, tasti speciali: tabella US
+    }
+
+    // Gia' tenuto premuto?
+    int heldIdx = -1;
+    for (int i = 0; i < _heldCount; i++) {
+        if (_held[i].ps2code == ps2code) {
+            heldIdx = i;
+            break;
+        }
+    }
+
+    if (pressed) {
+        if (heldIdx >= 0) {
+            return true;                    // ripetizione automatica della tastiera
+        }
+        const bool shift = _shiftL || _shiftR;
+        MSXSym sym;
+        if (_altGr) {
+            sym = (shift && entry->altgrShift.row != 0xFF) ? entry->altgrShift : entry->altgr;
+        } else {
+            sym = shift ? entry->shifted : entry->normal;
+        }
+        if (sym.row == 0xFF || _heldCount >= MAX_HELD_SYM) {
+            return true;                    // nessun equivalente MSX
+        }
+        _held[_heldCount++] = { ps2code, sym.row, sym.bit, sym.shift };
+        _matrix[sym.row] &= ~(1 << sym.bit);
+        refreshShift();
+        return true;
+    }
+
+    // Rilascio: libera il tasto MSX scelto alla pressione
+    if (heldIdx < 0) {
+        return true;
+    }
+    const HeldSym h = _held[heldIdx];
+    for (int i = heldIdx; i < _heldCount - 1; i++) {
+        _held[i] = _held[i + 1];
+    }
+    _heldCount--;
+    bool stillUsed = false;                 // un altro tasto tiene lo stesso tasto MSX?
+    for (int i = 0; i < _heldCount; i++) {
+        if (_held[i].row == h.row && _held[i].bit == h.bit) {
+            stillUsed = true;
+        }
+    }
+    if (!stillUsed) {
+        _matrix[h.row] |= (1 << h.bit);
+    }
+    refreshShift();
+    return true;
+}
+
+#endif // KB_LAYOUT == KB_LAYOUT_IT
 
 
 // ============================================================================
@@ -174,6 +289,13 @@ void MSXKeyboard::begin(PS2Keyboard* ps2) {
     memset(_matrix, 0xFF, sizeof(_matrix));
     memset(_vkeys,  0,    sizeof(_vkeys));
     _insertMode = true;
+#if KB_LAYOUT == KB_LAYOUT_IT
+    _heldCount = 0;
+    _shiftL = _shiftR = _altGr = false;
+    Serial.println("Keyboard layout: IT");
+#else
+    Serial.println("Keyboard layout: US");
+#endif
 }
 
 // ============================================================================
@@ -231,23 +353,39 @@ void MSXKeyboard::update() {
     // Prima aggiorna i tasti virtuali (decrementa/rilascia)
     updateVirtualKeys();
 
-    // Poi processa i byte PS/2 in arrivo
+    // Poi processa i byte PS/2 in arrivo: al massimo UN evento tasto per frame emulato.
+    // Il BIOS scandisce la tastiera una volta per frame (interrupt VDP): se pressione e
+    // rilascio arrivassero nello stesso frame (tasto battuto veloce, o emulazione rallentata
+    // dal pacing audio) il BIOS non vedrebbe mai il tasto. Il resto resta nel buffer PS/2.
     if (!_ps2) return;
     while (_ps2->available()) {
-        processCode(_ps2->read());
+        if (processCode(_ps2->read())) {
+            break;
+        }
     }
 }
 
-void MSXKeyboard::processCode(uint8_t code) {
-    if (code == 0xE0) { _extendedCode = true;  return; }
-    if (code == 0xF0) { _breakCode    = true;  return; }
+bool MSXKeyboard::processCode(uint8_t code) {
+    // Pause: E1 14 77 E1 F0 14 F0 77, senza rilascio. Va scartata tutta (altrimenti
+    // 0x14 verrebbe preso per CTRL).
+    if (_pauseSkip) { _pauseSkip--; return false; }
+    if (code == 0xE1) { _pauseSkip = 7; _extendedCode = false; _breakCode = false; return false; }
+
+    if (code == 0xE0) { _extendedCode = true;  return false; }
+    if (code == 0xF0) { _breakCode    = true;  return false; }
 
     bool extended = _extendedCode;
     bool pressed  = !_breakCode;
     _extendedCode = false;
     _breakCode    = false;
 
+    // Codici di servizio della tastiera (BAT ok, echo, ack, resend, errori): non sono tasti
+    if (code == 0xAA || code == 0xEE || code == 0xFA || code == 0xFE || code == 0x00 || code == 0xFF) {
+        return false;
+    }
+
     applyKey(code, extended, pressed);
+    return true;
 }
 
 // ============================================================================
@@ -319,20 +457,13 @@ void MSXKeyboard::applyKey(uint8_t ps2code, bool extended, bool pressed) {
         // Continua con il lookup normale che mapperà a row8 bit3
     }
     
-    // ── Lookup tabella IT (se abilitato) ────────────────────────────────────
-    #ifdef MSX_LAYOUT_IT
-        for (int i = 0; i < keyMapITSize; i++) {
-            const PS2toMSX& e = keyMapIT[i];
-            if (e.ps2code == ps2code && e.extended == extended) {
-                if (e.msxRow < MSX_ROWS) {
-                    if (pressed) _matrix[e.msxRow] &= ~(1 << e.msxBit);
-                    else         _matrix[e.msxRow] |=  (1 << e.msxBit);
-                }
-                return;
-            }
+    // ── Layout IT simbolico (se abilitato) ──────────────────────────────────
+    #if KB_LAYOUT == KB_LAYOUT_IT
+        if (applyKeyIT(ps2code, extended, pressed)) {
+            return;
         }
     #endif
-    
+
     // ── Lookup tabella US (fallback) ─────────────────────────────────────────
     for (int i = 0; i < keyMapUSSize; i++) {
         const PS2toMSX& e = keyMapUS[i];

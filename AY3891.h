@@ -14,34 +14,25 @@
  *
  * AY3891.h  –  Emulatore AY-3-8910 (PSG) per MSX su RP2040
  * ============================================================
- * Output : GPIO15 → PWM 8-bit → filtro RC → PAM8403
+ * Solo sintesi: l'uscita (I2S MAX98357A oppure PWM -> PAM8403) e il tempo
+ * reale sono gestiti da AudioOut (vedi AudioOut.h e PiMSX_config.h).
  *
- * Architettura:
- *   • Core0 chiama update() nel loop di throttle per riempire il ring buffer
- *   • ISR PWM (Core0) legge un campione per ciclo PWM → duty cycle
+ * Architettura (audio-locked):
+ *   • Core0 esegue lo Z80 una scanline alla volta e, dopo ogni scanline, chiede
+ *     ad AudioOut i campioni corrispondenti ai cicli emulati: AudioOut chiama
+ *     renderSample() con i registri di QUEL momento.
+ *   • Il DMA audio consuma i campioni a velocita' reale e detta il pacing.
  *
  * Scelte progettuali:
- *   • Sample rate  22050 Hz
- *   • Risoluzione PWM  8-bit (256 livelli)
+ *   • Sample rate  AUDIO_SAMPLE_RATE (22050 Hz)
+ *   • Uscita 16 bit unipolare (come il chip): 3 canali × ~10880 = ~32640 max
  *   • Accumulatori Q10 interi – zero virgola mobile
  *   • LUT logaritmica hardware-accurate (16 livelli, misurati sul chip reale)
- *   • Ring buffer 1024 campioni (~46 ms): margine ampio contro underrun da throttle
- *
- * Strategia anti-glitch (tick periodici):
- *   Il problema classico è che delayMicroseconds() blocca Core0 mentre l'ISR
- *   consuma il buffer. Con un frame budget di ~8 ms e un delay di altri ~8 ms,
- *   il buffer da 512 campioni (23 ms) si svuota prima del prossimo update().
- *
- *   Soluzione: update() diventa DEMAND-DRIVEN.
- *   Invece di produrre sempre un numero fisso di campioni, produce abbastanza
- *   campioni per portare il buffer a AY_BUF_HIGH_WATER.
- *   Il loop di throttle in MSXloop chiama psg.update() invece di
- *   delayMicroseconds(), cedendo CPU senza mai lasciare il buffer vuoto.
  *
  * Costanti Q10 precompilate (×1024 del valore reale):
- *   TONE_STEP  = AY_CLK × 128  / SAMPLE_RATE  = 10 389
- *   NOISE_STEP = AY_CLK × 64   / SAMPLE_RATE  =  5 194
- *   ENV_STEP   = AY_CLK × 4    / SAMPLE_RATE  =    324
+ *   TONE_STEP  = AY_CLK × 128  / SAMPLE_RATE
+ *   NOISE_STEP = AY_CLK × 64   / SAMPLE_RATE
+ *   ENV_STEP   = AY_CLK × 4    / SAMPLE_RATE
  *
  * Mappa registri AY-3-8910:
  *   R0-R5   Periodo tono A/B/C (12-bit, diviso in low+high)
@@ -57,35 +48,9 @@
 
 #pragma once
 #include <Arduino.h>
-#include "hardware/pwm.h"
-#include "hardware/irq.h"
-#include "hardware/clocks.h"
+#include "PiMSX_config.h"
 
-// ─── Configurazione hardware ──────────────────────────────────────────────────
-#define AY_AUDIO_PIN      15          // GPIO15 = slice 7, canale B
-#define AY_SAMPLE_RATE    22050       // Hz
-#define AY_CLOCK_HZ       1789772UL  // MSX NTSC: CPU_CLK / 2
-
-// ─── Volume master ────────────────────────────────────────────────────────────
-// Range 0-255: 255 = massimo hardware, 0 = silenzio assoluto.
-// Incorporato in _scaledVolLUT una volta in begin(); zero overhead a runtime.
-#define AY_MASTER_VOLUME  20         // ← regola qui il volume (0-255)
-
-// ─── Ring buffer (potenza di 2) ───────────────────────────────────────────────
-// 1024 campioni = ~46 ms: assorbe il delay di throttle (~8 ms) +
-// variazioni di timing senza underrun.
-#define AY_BUF_BITS       10
-#define AY_BUF_SIZE       (1 << AY_BUF_BITS)   // 1024 campioni (~46 ms)
-#define AY_BUF_MASK       (AY_BUF_SIZE - 1)
-
-// ─── Watermark buffer (update demand-driven) ─────────────────────────────────
-// update() produce campioni fino a raggiungere HIGH_WATER, poi si ferma.
-// Chiamata nel loop di throttle (vedi MSXloop) invece di delayMicroseconds():
-// mantiene il buffer pieno senza bloccare l'ISR.
-//   HIGH_WATER 800 = ~36 ms  (< BUF_SIZE − 32: lascia margine di sicurezza)
-//   LOW_WATER  368 = ~1 frame (soglia diagnostica: se scende qui c'è un problema)
-#define AY_BUF_HIGH_WATER 950
-#define AY_BUF_LOW_WATER  368
+#define AY_SAMPLE_RATE    AUDIO_SAMPLE_RATE
 
 // ─── Costanti Q10 (integer × 1024) ───────────────────────────────────────────
 #define AY_TONE_STEP_Q10   ((uint32_t)(AY_CLOCK_HZ * 128UL / AY_SAMPLE_RATE))
@@ -114,16 +79,9 @@ public:
     void    setPortB(uint8_t state)  { _portB = state; }
     uint8_t getPortB()         const { return _portB;  }
 
-    // Campioni disponibili nel buffer (lettura ISR-safe via snapshot atomico)
-    uint16_t available() const {
-        return (uint16_t)((_wIdx - _rIdx) & AY_BUF_MASK);
-    }
-
-    // Produce campioni finché il buffer non raggiunge AY_BUF_HIGH_WATER.
-    // Chiamare sia una volta per frame (dopo pushFrameToDisplay) sia nel
-    // loop di throttle, in sostituzione di delayMicroseconds().
-    // Se il buffer è già sopra HIGH_WATER la funzione ritorna subito (no-op).
-    void    update();
+    // Avanza il chip di un campione e restituisce l'uscita mixata dei 3 canali
+    // (0 .. ~32640, unipolare). Chiamata da AudioOut in base ai cicli emulati.
+    HOT uint16_t renderSample();
 
 private:
     uint8_t _regs[16];
@@ -138,6 +96,10 @@ private:
     };
     ToneCh _chA, _chB, _chC;
 
+    // Periodi (aggiornati a ogni scrittura nei registri 0-6, mai 0)
+    uint16_t _perA, _perB, _perC;
+    uint8_t  _perN;
+
     // ── Rumore ───────────────────────────────────────────────────────────────
     uint32_t _noiseAccum;
     uint32_t _noiseLFSR;
@@ -149,30 +111,20 @@ private:
     uint8_t  _envAttack;
     bool     _envHolding;
     uint8_t  _envVol;
-    uint8_t  _envLevel;
+    uint16_t _envLevel;
 
     // ── Livelli canale precalcolati ───────────────────────────────────────────
-    uint8_t  _levelA;
-    uint8_t  _levelB;
-    uint8_t  _levelC;
-
-    // ── Ring buffer ──────────────────────────────────────────────────────────
-    volatile uint8_t  _buf[AY_BUF_SIZE];
-    volatile uint16_t _wIdx;
-    volatile uint16_t _rIdx;
-
-    uint _pwmSlice;
+    uint16_t _levelA;
+    uint16_t _levelB;
+    uint16_t _levelC;
 
     static const uint8_t _volLUT[16];
-    uint8_t _scaledVolLUT[16];
+    uint16_t _volLUT16[16];             // _volLUT × 128/3: tre canali al massimo ~= 32640
 
-    static AY3891* _instance;
-    static void    _pwmISR();
-
-    void    _stepTone(ToneCh& ch, uint16_t period);
-    void    _stepNoise(uint8_t noisePeriod);
-    void    _stepEnvelope();
-    void    _initEnvelope();
-    uint8_t _mixSample();
-    void    _pushSample(uint8_t s);
+    void     _updatePeriods();
+    void     _stepTone(ToneCh& ch, uint16_t period);
+    void     _stepNoise(uint8_t noisePeriod);
+    void     _stepEnvelope();
+    void     _initEnvelope();
+    uint16_t _mixSample();
 };

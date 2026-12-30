@@ -15,15 +15,19 @@
  * MSX1_Pico.ino - Emulatore MSX1 per Raspberry Pi Pico (RP2040)
  *
  * Hardware:
- *   - RP2040 @ 276 MHz (overclocked)
+ *   - RP2040 @ 300 MHz (overclock, vreg 1.30 V, clk_peri = clk_sys: come Pi64)
  *   - Display ILI9341 320x240 via SPI + TFT_eSPI (DMA)
- *   - Audio PWM su GPIO15 → filtro RC 2 stadi → PAM8403
+ *   - Audio I2S → MAX98357A (BCLK GP26, LRCLK GP27, DIN GP28), predefinito,
+ *     oppure PWM su GPIO15 → filtro RC 2 stadi → PAM8403 (vedi PiMSX_config.h)
+ *   - Tempo reale dettato dall'audio: il DMA audio (quarzo) consuma i campioni,
+ *     l'emulazione aspetta quando e' in anticipo (come Pi64)
  *   - Tastiera PS/2
  *   - Joystick FunduinoJoystick a 5 vie + 2 pulsanti (per browser)
  *   - SD card su SPI1 con ROM in /piMSX/games/
  *
  * Architettura:
  *   - Core0: browser ROM → caricamento → emulazione Z80 + TMS9918 rendering + AY-3-8910 audio
+ *            (campioni prodotti in proporzione ai cicli Z80 emulati, pacing sul ring audio)
  *   - Core1: push frame buffer → ILI9341 via DMA SPI
  *
  * Memory map Z80:
@@ -39,12 +43,18 @@
 #include <Arduino.h>
 #include <TFT_eSPI.h>
 #include "pico/multicore.h"
+#include "pico/stdlib.h"
 #include "hardware/clocks.h"
+#include "hardware/vreg.h"
 #include "FunduinoJoystick.h"
 #include "joystick_config.h"
 #include "Z80.h"
 #include "TMS9918.h"
 #include "AY3891.h"
+#include "AudioOut.h"
+#include "PiMSX_config.h"
+#include "JoystickRouter.h"
+#include "AudioVolume.h"
 #include "PS2Keyboard.h"
 #include "MSXKeyboard.h"
 #include "MSX_ROM.h"          // Array const in flash con BIOS + BASIC
@@ -57,11 +67,8 @@
 // CONFIGURAZIONE HARDWARE
 // ============================================================================
 
-// PS/2 keyboard pins
-#define PS2_CLOCK_PIN 28
-#define PS2_DATA_PIN 27
-
-#define REBOOT_BUTTON_PIN 26
+// PS/2 keyboard e pulsante di reset: i pin dipendono dall'uscita audio,
+// vedi PiMSX_config.h (I2S: PS/2 CLK 15 / DATA 14, reset 22; PWM: PS/2 28/27, reset 26)
 
 // ============================================================================
 // OGGETTI GLOBALI
@@ -162,7 +169,7 @@ uint8_t memRead(uint16_t addr) {
         if (loader.hasCartAt(addr))
             return loader.readCart(addr);
         else
-            return 0xFF;   // area non mappata
+            return loader.readCartMirror(addr);   // ROM <= 16 KB: specchiata nelle altre pagine
     }
 
     switch (slot) {
@@ -273,42 +280,45 @@ void ioWrite(uint8_t port, uint8_t value) {
 // TIMING MSX1
 // ============================================================================
 
-// MSX1 NTSC: Z80 @ 3.579545 MHz, 60 Hz, 262 scanline/frame
+// MSX1 NTSC: Z80 @ 3.579545 MHz, 262 scanline/frame da 228 cicli (342 pixel VDP)
+//            = 59736 cicli/frame = 59.92 Hz, come la macchina vera
 // MSX1 PAL:  Z80 @ 3.546895 MHz, 50 Hz, 313 scanline/frame
 // Usiamo NTSC per semplicità
+//
+// Il tempo reale NON viene piu' da micros(): lo detta il DMA audio (vedi AudioOut).
 
-#define CPU_CLOCK_HZ     3579545UL   // Hz
-#define FRAME_RATE_HZ    60
+#define CPU_CLOCK_HZ     MSX_CPU_CLOCK_HZ   // Hz (PiMSX_config.h)
 #define SCANLINES_FRAME  262
 #define ACTIVE_LINES     192
-#define CYCLES_PER_FRAME (CPU_CLOCK_HZ / FRAME_RATE_HZ)  // ~59659 cicli/frame
-
-// Cicli per scanline
-#define CYCLES_PER_LINE  (CYCLES_PER_FRAME / SCANLINES_FRAME)  // ~228
-
-// ============================================================================
-// VARIABILI DI TIMING
-// ============================================================================
-
-static uint32_t frameCount = 0;
-static uint32_t lastFrameUs = 0;
-static uint32_t targetFrameUs = 1000000UL / FRAME_RATE_HZ;  // 16667 µs
+#define CYCLES_PER_LINE  228
+#define CYCLES_PER_FRAME (CYCLES_PER_LINE * SCANLINES_FRAME)  // 59736 cicli/frame
 
 // ============================================================================
 // SETUP
 // ============================================================================
 
 void setup() {
+    // --- Overclock a PICO_CLOCK_KHZ (300 MHz), stessa sequenza del Pi64 ---
+    // Prima di tutto il resto, cosi' TFT, SPI e PIO partono gia' con il clock finale.
+    vreg_set_voltage(VREG_VOLTAGE_1_30);
+    const bool clockOk = set_sys_clock_khz(PICO_CLOCK_KHZ, true);
+    if (clockOk) {
+        clock_configure(
+            clk_peri,
+            0,                                                  // nessun glitchless mux
+            CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLKSRC_PLL_SYS,   // sorgente: PLL di sistema
+            PICO_CLOCK_KHZ * 1000,                              // frequenza in ingresso
+            PICO_CLOCK_KHZ * 1000                               // frequenza in uscita (SPI piu' veloci)
+        );
+    }
+
     Serial.begin(115200);
     delay(500);
     Serial.println("\n=== MSX1 Pico Emulator ===");
-
-    // --- Overclock a 276 MHz ---
-    if (!set_sys_clock_khz(276000, true)) {
-        Serial.println("WARNING: overclock 276MHz failed, running at default");
-    } else {
-        Serial.printf("CPU clock: %lu Hz\n", clock_get_hz(clk_sys));
+    if (!clockOk) {
+        Serial.printf("WARNING: overclock %u kHz failed, running at default\n", (unsigned)PICO_CLOCK_KHZ);
     }
+    Serial.printf("CPU clock: %lu Hz\n", (unsigned long)clock_get_hz(clk_sys));
 
     // Inizializza display
     tft.init();
@@ -330,6 +340,9 @@ void setup() {
         while(1);
     }
     
+    // Volume salvato (EEPROM) -> guadagno audio
+    audioVolumeInit();
+
     // Crea menu
     menu = new MsxMenu(&tft, activeJoy);
     
@@ -577,15 +590,25 @@ void MSXsetup() {
                     rebootPicoISR, 
                     FALLING);  // trigger su pressione (LOW)
 
+#if JOY_SINGLE_PORT_SWITCH
+    // Joystick singolo: pulsante di switch porta (come Pi64)
+    joyPortBegin();
+#endif
+
     Serial.println("Init Z80...");
     cpu.begin(memRead, memWrite, ioRead, ioWrite);
     cpu.reset();
+
+    // Uscita audio su core0 (l'IRQ DMA gira qui). Da ora il tempo reale lo detta l'audio.
+    Serial.println("Init audio " AUDIO_OUT_NAME "...");
+    if (!audioOut.begin()) {
+        Serial.println("WARNING: audio non avviato, pacing di riserva sul timer del Pico");
+    }
 
     Serial.println("Starting core1 display task...");
     vdp.startDisplayCore();
 
     Serial.println("MSX1 running!\n");
-    lastFrameUs = micros();
 }
 
 
@@ -594,58 +617,102 @@ void MSXsetup() {
 // LOOP PRINCIPALE (Core0)
 // ============================================================================
 
-void MSXloop() {
+// Cicli eseguiti oltre la fine della riga precedente (un'istruzione non si spezza):
+// vengono tolti dalla riga successiva, cosi' la durata media della riga e' esatta.
+static int lineCarry = 0;
 
-    static const uint32_t TARGET_US = 16667;  // 60 fps
-    static uint32_t lastFrameUs = micros();
+// Esegue lo Z80 per una scanline; ritorna i cicli effettivamente eseguiti.
+// clearFlag: durante il display attivo l'INT del VDP viene consumato subito (come prima),
+// durante il blanking resta attivo finche' il programma non legge lo status.
+static inline uint32_t runLine(bool clearFlag) {
+    const int budget = CYCLES_PER_LINE - lineCarry;
+    int cyclesRun = 0;
+    while (cyclesRun < budget) {
+        cyclesRun += cpu.step();
+        // verifica interrupt dopo ogni istruzione
+        if (vdp.getInterruptFlag() && cpu.IFF1) {
+            cpu.triggerINT(0xFF);
+            if (clearFlag) {
+                vdp.clearInterruptFlag();
+            }
+        }
+    }
+    lineCarry = cyclesRun - budget;
+    return (uint32_t)cyclesRun;
+}
+
+void MSXloop() {
+#if PROFILE_STATS
+    uint32_t frames = 0;
+    uint32_t statsT0 = time_us_32();
+    uint32_t lastWait = 0;
+    uint32_t lastTrips = 0;
+#endif
+
+#if JOY_SINGLE_PORT_SWITCH
+    joyPortShowMessage();
+#endif
 
     while (true) {
-        // JOYSTICK (invariato)
-        uint8_t joy1 = joystick1 ? joystick1->readDebounced() : 0xFF;
-        uint8_t joy2 = joystick2 ? joystick2->readDebounced() : 0xFF;
+        // JOYSTICK
+#if JOY_SINGLE_PORT_SWITCH
+        // un solo joystick fisico, sul connettore MSX scelto con il pulsante di switch
+        joyPortService();
+        const uint8_t joyPhys = joystick1 ? joystick1->readDebounced() : 0xFF;
+        const uint8_t joy1 = (g_joyPort == 1) ? joyPhys : 0xFF;
+        const uint8_t joy2 = (g_joyPort == 2) ? joyPhys : 0xFF;
+#else
+        const uint8_t joy1 = joystick1 ? joystick1->readDebounced() : 0xFF;
+        const uint8_t joy2 = joystick2 ? joystick2->readDebounced() : 0xFF;
+#endif
         psg.setPortA(joy1);
         psg.setPortB(joy2);
 
         vdp.prepareSpriteList();
 
-        // DISPLAY ATTIVO (192 linee)
-        for (int line = 0; line < ACTIVE_LINES; line++) {
-            int cyclesRun = 0;
-            while (cyclesRun < CYCLES_PER_LINE) {
-                cyclesRun += cpu.step();
-                // verifica interrupt dopo ogni istruzione
-                if (vdp.getInterruptFlag() && cpu.IFF1) {
-                    cpu.triggerINT(0xFF);
-                    vdp.clearInterruptFlag();
-                }
+        for (int line = 0; line < SCANLINES_FRAME; line++) {
+            // PACING: ogni AUDIO_PACE_LINES righe (~0.5 ms) si allinea al DMA audio
+            if ((line % AUDIO_PACE_LINES) == 0) {
+                audioOut.pace(psg);
             }
-            vdp.renderScanline(line);
-        }
 
-        // VBLANK
-        vdp.signalVBlank();
+            const bool active = line < ACTIVE_LINES;
+            const uint32_t cycles = runLine(active);
+            if (active) {
+                vdp.renderScanline(line);
+            }
 
-        // BLANKING (linee rimanenti)
-        for (int line = 0; line < (SCANLINES_FRAME - ACTIVE_LINES); line++) {
-            int cyclesRun = 0;
-            while (cyclesRun < CYCLES_PER_LINE) {
-                cyclesRun += cpu.step();
-                // --- stessa verifica anche durante il blanking ---
-                if (vdp.getInterruptFlag() && cpu.IFF1) {
-                    cpu.triggerINT(0xFF);
-                }
+            // AUDIO: campioni del PSG per il tempo emulato di questa riga
+            audioOut.advance(psg, cycles);
+
+            // VBLANK dopo l'ultima riga visibile
+            if (line == ACTIVE_LINES - 1) {
+                vdp.signalVBlank();
             }
         }
 
         vdp.pushFrameToDisplay();
         msxKeyboard.update();
-        psg.update();
 
-        // THROTTLE con audio
-        const uint32_t frameEnd = lastFrameUs + TARGET_US;
-        while ((int32_t)(micros() - frameEnd) < 0) {
-            psg.update();
+#if PROFILE_STATS
+        if (++frames % 300 == 0) {
+            const uint32_t now = time_us_32();
+            const uint32_t elapsed = now - statsT0;
+            const uint32_t waited = audioOut.stats.waitUs - lastWait;
+            statsT0 = now;
+            lastWait = audioOut.stats.waitUs;
+            Serial.printf("[emu] %u fps x100, cpu libera %u%%, fill %u/%u, guardrail %u (filler %u), drop %u\n",
+                          (unsigned)(300ULL * 100000000ULL / (elapsed ? elapsed : 1)),
+                          (unsigned)(elapsed ? 100ULL * waited / elapsed : 0),
+                          (unsigned)audioOut.fillFrames(), (unsigned)AUDIO_RING_FRAMES,
+                          (unsigned)(audioOut.stats.guardTrips - lastTrips),
+                          (unsigned)audioOut.stats.fillerSamples,
+                          (unsigned)audioOut.stats.dropped);
+            lastTrips = audioOut.stats.guardTrips;
+            Serial.printf("[kbd] byte %u, errori frame %u, glitch %u, overflow %u\n",
+                          (unsigned)PS2Keyboard::bytesReceived(), (unsigned)PS2Keyboard::frameErrors(),
+                          (unsigned)PS2Keyboard::glitches(), (unsigned)PS2Keyboard::overflows());
         }
-        lastFrameUs = frameEnd;
+#endif
     }
 }

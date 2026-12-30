@@ -150,8 +150,7 @@ int Z80::execute(int cycles) {
                               intCount, PC, IM, (int)IFF1);
             }
             pendingINT = false;
-            IFF2 = IFF1;
-            IFF1       = false;
+            IFF1 = IFF2 = false;   // FIX: l'INT azzera ENTRAMBI gli IFF
             halted     = false;
             push(PC);
             switch (IM) {
@@ -231,8 +230,7 @@ int Z80::step() {
                           intCount, PC, IM, (int)IFF1);
         }
         pendingINT = false;
-        IFF2 = IFF1;
-        IFF1       = false;
+        IFF1 = IFF2 = false;   // FIX: l'INT azzera ENTRAMBI gli IFF
         halted     = false;
         push(PC);
         int cost = 13;
@@ -348,8 +346,8 @@ void Z80::adc16(uint16_t value) {
     uint32_t result = hl + value + (F & FLAG_C);
     F = (((hl ^ value ^ result) >> 8) & FLAG_H) |
         ((result >> 16) & FLAG_C) |
-        sz53Table[(result >> 8) & 0xFF] |
-        (((hl ^ value ^ 0x8000) & (value ^ result) & 0x8000) >> 11);
+        (sz53Table[(result >> 8) & 0xFF] & ~FLAG_Z) | ((result & 0xFFFF) ? 0 : FLAG_Z) |   // FIX: Z su 16 bit
+        (((hl ^ value ^ 0x8000) & (value ^ result) & 0x8000) >> 13);   // FIX: overflow -> bit PV (0x04); con >>11 finiva nel flag H
     H = (result >> 8) & 0xFF;
     L =  result       & 0xFF;
 }
@@ -360,8 +358,8 @@ void Z80::sbc16(uint16_t value) {
     F = FLAG_N |
         (((hl ^ value ^ result) >> 8) & FLAG_H) |
         ((result >> 16) & FLAG_C) |
-        sz53Table[(result >> 8) & 0xFF] |
-        (((hl ^ value) & (hl ^ result) & 0x8000) >> 11);
+        (sz53Table[(result >> 8) & 0xFF] & ~FLAG_Z) | ((result & 0xFFFF) ? 0 : FLAG_Z) |   // FIX: Z su 16 bit
+        (((hl ^ value) & (hl ^ result) & 0x8000) >> 13);   // FIX: overflow -> bit PV (0x04); con >>11 finiva nel flag H
     H = (result >> 8) & 0xFF;
     L =  result       & 0xFF;
 }
@@ -578,19 +576,15 @@ int Z80::exec(uint8_t opcode) {
                             return 4;
                         }
                         case 4: { // DAA
-                            uint8_t corr = 0;
-                            uint8_t cflag = 0;
-                            if (F & FLAG_N) {
-                                if ((F & FLAG_H) || (A & 0x0F) > 9)  corr |= 0x06;
-                                if ((F & FLAG_C) || A > 0x99)        { corr |= 0x60; cflag = FLAG_C; }
-                                A -= corr;
-                            } else {
-                                if ((F & FLAG_H) || (A & 0x0F) > 9)  corr |= 0x06;
-                                if ((F & FLAG_C) || A > 0x99)        { corr |= 0x60; cflag = FLAG_C; }
-                                A += corr;
-                            }
-                            F = (F & FLAG_N) | cflag | sz53Table[A] | parityTable[A] |
-                                ((corr & 0x06) ? FLAG_H : 0);
+                            // FIX: il flag H usava la correzione; deve usare il nibble basso
+                            // ORIGINALE (add: >9; sub: H && <6). Verificato con ZEXDOC.
+                            const uint8_t lo = A & 0x0F;
+                            uint8_t corr = 0, cflag = F & FLAG_C, hflag;
+                            if ((F & FLAG_H) || lo > 9) corr |= 0x06;
+                            if ((F & FLAG_C) || A > 0x99) { corr |= 0x60; cflag = FLAG_C; }
+                            if (F & FLAG_N) { hflag = ((F & FLAG_H) && lo < 6) ? FLAG_H : 0; A -= corr; }
+                            else            { hflag = (lo > 9) ? FLAG_H : 0;                  A += corr; }
+                            F = (F & FLAG_N) | cflag | hflag | sz53Table[A] | parityTable[A];
                             return 4;
                         }
                         case 5: { // CPL
@@ -911,7 +905,7 @@ int Z80::executeED(uint8_t op) {
                 writeByte((D<<8)|E,v);
                 uint16_t hl=((H<<8)|L)+1, de=((D<<8)|E)+1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; D=de>>8;E=de&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&(FLAG_C|FLAG_Z|FLAG_S))|(bc?FLAG_PV:0);
+                { uint8_t n_=A+v; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|(bc?FLAG_PV:0)|(n_&FLAG_X)|((n_&0x02)<<4); }
                 return 16;
             }
             case 0xA8: {    // LDD
@@ -919,7 +913,7 @@ int Z80::executeED(uint8_t op) {
                 writeByte((D<<8)|E,v);
                 uint16_t hl=((H<<8)|L)-1, de=((D<<8)|E)-1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; D=de>>8;E=de&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&(FLAG_C|FLAG_Z|FLAG_S))|(bc?FLAG_PV:0);
+                { uint8_t n_=A+v; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|(bc?FLAG_PV:0)|(n_&FLAG_X)|((n_&0x02)<<4); }
                 return 16;
             }
             case 0xB0: {    // LDIR
@@ -927,8 +921,9 @@ int Z80::executeED(uint8_t op) {
                 writeByte((D<<8)|E,v);
                 uint16_t hl=((H<<8)|L)+1, de=((D<<8)|E)+1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; D=de>>8;E=de&0xFF; B=bc>>8;C=bc&0xFF;
-                if (bc) { PC-=2; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|FLAG_PV; return 21; }
-                F=(F&(FLAG_C|FLAG_Z|FLAG_S));
+                { uint8_t n_=A+v; uint8_t xy_=(n_&FLAG_X)|((n_&0x02)<<4);
+                  if (bc) { PC-=2; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|FLAG_PV|xy_; return 21; }
+                  F=(F&(FLAG_C|FLAG_Z|FLAG_S))|xy_; }
                 return 16;
             }
             case 0xB8: {    // LDDR
@@ -936,8 +931,9 @@ int Z80::executeED(uint8_t op) {
                 writeByte((D<<8)|E,v);
                 uint16_t hl=((H<<8)|L)-1, de=((D<<8)|E)-1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; D=de>>8;E=de&0xFF; B=bc>>8;C=bc&0xFF;
-                if (bc) { PC-=2; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|FLAG_PV; return 21; }
-                F=(F&(FLAG_C|FLAG_Z|FLAG_S));
+                { uint8_t n_=A+v; uint8_t xy_=(n_&FLAG_X)|((n_&0x02)<<4);
+                  if (bc) { PC-=2; F=(F&(FLAG_C|FLAG_Z|FLAG_S))|FLAG_PV|xy_; return 21; }
+                  F=(F&(FLAG_C|FLAG_Z|FLAG_S))|xy_; }
                 return 16;
             }
             // CPI, CPD, CPIR, CPDR
@@ -946,7 +942,8 @@ int Z80::executeED(uint8_t op) {
                 uint8_t r=A-v;
                 uint16_t hl=((H<<8)|L)+1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&FLAG_C)|FLAG_N|sz53Table[r]|(bc?FLAG_PV:0)|((A^v^r)&FLAG_H);
+                { uint8_t h_=(A^v^r)&FLAG_H; uint8_t n_=r-(h_?1:0);
+                F=(F&FLAG_C)|FLAG_N|(sz53Table[r]&(FLAG_S|FLAG_Z))|(bc?FLAG_PV:0)|h_|(n_&FLAG_X)|((n_&0x02)<<4); }
                 return 16;
             }
             case 0xA9: {    // CPD
@@ -954,7 +951,8 @@ int Z80::executeED(uint8_t op) {
                 uint8_t r=A-v;
                 uint16_t hl=((H<<8)|L)-1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&FLAG_C)|FLAG_N|sz53Table[r]|(bc?FLAG_PV:0)|((A^v^r)&FLAG_H);
+                { uint8_t h_=(A^v^r)&FLAG_H; uint8_t n_=r-(h_?1:0);
+                F=(F&FLAG_C)|FLAG_N|(sz53Table[r]&(FLAG_S|FLAG_Z))|(bc?FLAG_PV:0)|h_|(n_&FLAG_X)|((n_&0x02)<<4); }
                 return 16;
             }
             case 0xB1: {    // CPIR
@@ -962,7 +960,8 @@ int Z80::executeED(uint8_t op) {
                 uint8_t r=A-v;
                 uint16_t hl=((H<<8)|L)+1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&FLAG_C)|FLAG_N|sz53Table[r]|(bc?FLAG_PV:0)|((A^v^r)&FLAG_H);
+                { uint8_t h_=(A^v^r)&FLAG_H; uint8_t n_=r-(h_?1:0);
+                F=(F&FLAG_C)|FLAG_N|(sz53Table[r]&(FLAG_S|FLAG_Z))|(bc?FLAG_PV:0)|h_|(n_&FLAG_X)|((n_&0x02)<<4); }
                 if (bc && r!=0) { PC-=2; return 21; }
                 return 16;
             }
@@ -971,7 +970,8 @@ int Z80::executeED(uint8_t op) {
                 uint8_t r=A-v;
                 uint16_t hl=((H<<8)|L)-1, bc=((B<<8)|C)-1;
                 H=hl>>8;L=hl&0xFF; B=bc>>8;C=bc&0xFF;
-                F=(F&FLAG_C)|FLAG_N|sz53Table[r]|(bc?FLAG_PV:0)|((A^v^r)&FLAG_H);
+                { uint8_t h_=(A^v^r)&FLAG_H; uint8_t n_=r-(h_?1:0);
+                F=(F&FLAG_C)|FLAG_N|(sz53Table[r]&(FLAG_S|FLAG_Z))|(bc?FLAG_PV:0)|h_|(n_&FLAG_X)|((n_&0x02)<<4); }
                 if (bc && r!=0) { PC-=2; return 21; }
                 return 16;
             }
@@ -1130,6 +1130,11 @@ int Z80::executeDDFD(bool isIX, uint8_t op) {
         case 0x64: /* LD IXh,IXh */ return 8;
         case 0x65: idx=(idx&0x00FF)|((uint16_t)idxL<<8); return 8;
         case 0x67: idx=(idx&0x00FF)|((uint16_t)A<<8); return 8;
+        // FIX: mancavano LD IXl,B/C/D/E (DD/FD 68..6B)
+        case 0x68: idx=(idx&0xFF00)|B; return 8;
+        case 0x69: idx=(idx&0xFF00)|C; return 8;
+        case 0x6A: idx=(idx&0xFF00)|D; return 8;
+        case 0x6B: idx=(idx&0xFF00)|E; return 8;
         case 0x6C: idx=(idx&0xFF00)|idxH; return 8;
         case 0x6D: /* LD IXl,IXl */ return 8;
         case 0x6F: idx=(idx&0xFF00)|A; return 8;
@@ -1221,7 +1226,7 @@ int Z80::executeDDFDCB(bool isIX, int8_t offset, uint8_t op) {
         uint8_t masked = val & (1 << bit);
         F = (F & FLAG_C) | FLAG_H |
             (masked ? 0 : FLAG_Z | FLAG_PV) |
-            (val & (FLAG_Y | FLAG_X)) |
+            ((addr >> 8) & (FLAG_Y | FLAG_X)) |      // X/Y dal byte alto dell'indirizzo
             (masked & FLAG_S);
         return 20;
     } else if ((op & 0xC0) == 0x80) {      // RES

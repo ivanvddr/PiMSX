@@ -114,6 +114,10 @@ public:
     uint32_t getDisplayFrameCount() const { return displayFrameCount; }
     void resetDisplayFrameCount() { displayFrameCount = 0; }
 
+    // Messaggio a schermo (es. "JOYSTICK ON PORT 1"), disegnato da core1 nella fascia
+    // libera sotto l'immagine. Chiamabile da core0; il testo viene copiato.
+    void postMessage(const char* text, uint32_t durationMs);
+
     inline void forceVBlank() {
         statusRegister |= 0x80;
         if (registers[1] & 0x20) {
@@ -187,6 +191,16 @@ private:
     void processSprites(Sprite* sprites, int& spriteCount);
     void renderSpriteLine(uint8_t* buffer, int line, Sprite* sprites, int spriteCount);
     bool checkSpriteCollision();
+
+    // Messaggio a schermo (scritto da core0, letto da core1)
+    volatile char     msgText[32] = {0};
+    volatile uint32_t msgDurationMs = 0;
+    volatile uint32_t msgSeq = 0;
+    uint32_t msgShownSeq = 0;      // solo core1
+    uint32_t msgUntilMs = 0;       // solo core1
+    bool     msgVisible = false;   // solo core1
+    void serviceMessage();         // core1
+    void drawMessage(const char* text);
 
     // Core1 display task
     static void core1Entry();

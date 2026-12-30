@@ -17,6 +17,7 @@
 #define JOYSTICK_CONFIG_H
 
 #include "FunduinoJoystick.h"
+#include "PiMSX_config.h"     // ENABLE_JOYSTICK_2 = !JOY_SINGLE_PORT_SWITCH
 
 #define JOY2_UP_PIN      7   // GP7
 #define JOY2_DOWN_PIN    8   // GP8
@@ -32,7 +33,9 @@
 
 // ===== CONFIGURAZIONE =====
 #define ENABLE_JOYSTICK_1    1  // 1 = attivo, 0 = disabilitato
-#define ENABLE_JOYSTICK_2    1  // 1 = attivo, 0 = disabilitato
+#ifndef ENABLE_JOYSTICK_2
+#define ENABLE_JOYSTICK_2    1  // 1 = attivo, 0 = disabilitato (impostato in PiMSX_config.h)
+#endif
 
 // ===== TIMING =====
 #define JOYSTICK_POLL_MS     10  // Frequenza polling (10ms = 100Hz)

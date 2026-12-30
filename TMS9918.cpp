@@ -159,11 +159,66 @@ void TMS9918::displayTask() {
 
             displayBusy = true;
             updateDisplay(bufferIdx);
+            serviceMessage();
             displayBusy = false;
             frameReady  = false;
         } else {
+            serviceMessage();
             tight_loop_contents();
         }
+    }
+}
+
+// ============================================================================
+// MESSAGGI A SCHERMO (scritti da core0, disegnati da core1)
+// ============================================================================
+
+void TMS9918::postMessage(const char* text, uint32_t durationMs) {
+    size_t i = 0;
+    for (; text[i] && i < sizeof(msgText) - 1; i++) {
+        msgText[i] = text[i];
+    }
+    msgText[i] = 0;
+    msgDurationMs = durationMs;
+    __sync_synchronize();          // testo visibile a core1 prima del nuovo numero di sequenza
+    msgSeq = msgSeq + 1;
+}
+
+void TMS9918::serviceMessage() {
+    const uint32_t seq = msgSeq;
+    if (seq != msgShownSeq) {
+        __sync_synchronize();
+        char text[sizeof(msgText)];
+        for (size_t i = 0; i < sizeof(text); i++) {
+            text[i] = msgText[i];
+        }
+        text[sizeof(text) - 1] = 0;
+        msgShownSeq = seq;
+        drawMessage(text);
+        msgUntilMs = millis() + msgDurationMs;
+        msgVisible = true;
+    } else if (msgVisible && (int32_t)(millis() - msgUntilMs) >= 0) {
+        drawMessage(nullptr);      // cancella
+        msgVisible = false;
+    }
+}
+
+void TMS9918::drawMessage(const char* text) {
+    // Fascia libera sotto l'immagine MSX (192 righe su 240)
+    const int y0 = displayOffsetY + SCREEN_HEIGHT;
+    const int h  = DISPLAY_HEIGHT - y0;
+    if (h < 16) {
+        return;                    // nessuno spazio libero: niente messaggio
+    }
+    tft->dmaWait();
+    tft->fillRect(0, y0, DISPLAY_WIDTH, h, TFT_BLACK);
+    if (text && text[0]) {
+        tft->setTextColor(TFT_YELLOW, TFT_BLACK);
+        tft->setTextSize(2);
+        tft->setTextDatum(MC_DATUM);
+        tft->drawString(text, DISPLAY_WIDTH / 2, y0 + h / 2);
+        tft->setTextDatum(TL_DATUM);
+        tft->setTextSize(1);
     }
 }
 
@@ -563,61 +618,62 @@ void TMS9918::renderSpriteLine(uint8_t* buffer, int line,
     int  sprSize = size16 ? 16 : 8;
     int  pixSize = mag    ?  2 : 1;
 
-    int spritesOnLine = 0;
-
+    // 1) Raccolta: i primi 4 sprite che intersecano la riga (indice crescente).
+    //    Il quinto imposta il flag 5S (bit 6) col suo numero e ferma la scansione.
+    int sel[4]; int nSel = 0;
     for (int i = 0; i < spriteCount; i++) {
         Sprite& spr = sprites[i];
+        int sprY = (int)spr.y + 1;
+        if (spr.y > 0xD0) sprY -= 256;
+        if (line < sprY || line >= sprY + sprSize * pixSize) continue;
+        if (nSel >= 4) {
+            if (!(statusRegister & 0x40))
+                statusRegister = (statusRegister & 0xE0) | 0x40 | (uint8_t)i;
+            break;
+        }
+        sel[nSel++] = i;
+    }
+    if (!nSel) return;
 
+    // 2) Disegno in ORDINE INVERSO: lo sprite 0 (priorita' piu' alta) viene
+    //    disegnato per ultimo e resta sopra. (Prima era il contrario: l'ultimo
+    //    sprite vinceva.) 'occ' registra i pixel occupati per la COLLISIONE
+    //    (flag C, bit 5): due sprite con pixel acceso sullo stesso punto, anche
+    //    se di colore trasparente.
+    uint8_t occ[SCREEN_WIDTH];
+    memset(occ, 0, sizeof(occ));
+
+    for (int k = nSel - 1; k >= 0; k--) {
+        Sprite& spr = sprites[sel[k]];
         int sprY = (int)spr.y + 1;
         if (spr.y > 0xD0) sprY -= 256;
 
-        int sprBottom = sprY + sprSize * pixSize;
-        if (line < sprY || line >= sprBottom) continue;
-
-        if (spritesOnLine >= 4) {
-            if (!(statusRegister & 0x40)) {
-                statusRegister = (statusRegister & 0xE0) | 0x40 | (uint8_t)i;
-            }
-            break;  // ← BREAK, non continua: hardware MSX ferma qui
-        }
-        spritesOnLine++;
-
         uint8_t color = spr.color & 0x0F;
-        if (color == 0) continue;
-
         bool earlyShift = (spr.color & 0x80) != 0;
         int  baseX      = (int)spr.x - (earlyShift ? 32 : 0);
-
         int relLine = line - sprY;
-        int py      = relLine / pixSize;  // riga nel pattern (0..sprSize-1)
-
+        int py      = relLine / pixSize;
         uint8_t patIdx = size16 ? (spr.pattern & 0xFC) : spr.pattern;
 
-        if (!size16) {
-            // Sprite 8x8: semplice
-            uint8_t patByte = vram[(patternTable + patIdx * 8 + py) & 0x3FFF];
+        int nHalf = size16 ? 2 : 1;
+        for (int halfX = 0; halfX < nHalf; halfX++) {
+            uint8_t patByte;
+            if (size16) {
+                int halfY = (py >= 8) ? 1 : 0;
+                uint8_t actualPat = patIdx + halfY + halfX * 2;
+                patByte = vram[(patternTable + (actualPat & 0xFF) * 8 + (py - halfY * 8)) & 0x3FFF];
+            } else {
+                patByte = vram[(patternTable + patIdx * 8 + py) & 0x3FFF];
+            }
+            int baseXQ = baseX + halfX * 8 * pixSize;
             for (int px = 0; px < 8; px++) {
                 if (!(patByte & (0x80 >> px))) continue;
                 for (int mx = 0; mx < pixSize; mx++) {
-                    WRITE_SPR_PIXEL(baseX + px * pixSize + mx);
-                }
-            }
-        } else {
-            // Sprite 16x16: 4 quadranti
-            // Layout: +0=top-left, +1=bottom-left, +2=top-right, +3=bottom-right
-            int halfY = (py >= 8) ? 1 : 0;
-            int patRow = py - halfY * 8;  // 0..7 nel sotto-quadrante
-
-            for (int halfX = 0; halfX < 2; halfX++) {
-                uint8_t actualPat = patIdx + halfY + halfX * 2;
-                uint8_t patByte = vram[(patternTable + (actualPat & 0xFF) * 8 + patRow) & 0x3FFF];
-                int baseXQ = baseX + halfX * 8 * pixSize;
-
-                for (int px = 0; px < 8; px++) {
-                    if (!(patByte & (0x80 >> px))) continue;
-                    for (int mx = 0; mx < pixSize; mx++) {
-                        WRITE_SPR_PIXEL(baseXQ + px * pixSize + mx);
-                    }
+                    int sx = baseXQ + px * pixSize + mx;       // (non 'x' ne' '_x': nomi usati dalla macro)
+                    if ((unsigned)sx >= (unsigned)SCREEN_WIDTH) continue;
+                    if (occ[sx]) statusRegister |= 0x20;     // collisione
+                    occ[sx] = 1;
+                    if (color) { WRITE_SPR_PIXEL(sx); }
                 }
             }
         }

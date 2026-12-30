@@ -25,23 +25,19 @@ const uint8_t AY3891::_volLUT[16] = {
     28,   39,   55,   77,  109,  154,  217,  255
 };
 
-AY3891* AY3891::_instance = nullptr;
-
 // ============================================================================
 // COSTRUTTORE
 // ============================================================================
 AY3891::AY3891()
     : _selReg(0), _portA(0xFF), _portB(0xFF),
+      _perA(1), _perB(1), _perC(1), _perN(1),
       _noiseAccum(0), _noiseLFSR(0x1FFFF), _noiseOut(1),
       _envAccum(0), _envCounter(0), _envAttack(0),
       _envHolding(false), _envVol(15), _envLevel(0),
-      _levelA(0), _levelB(0), _levelC(0),
-      _wIdx(0), _rIdx(0), _pwmSlice(0)
+      _levelA(0), _levelB(0), _levelC(0)
 {
-    _instance = this;
-    memset(_regs,         0,    sizeof(_regs));
-    memset((void*)_buf,   0x00, sizeof(_buf));
-    memset(_scaledVolLUT, 0,    sizeof(_scaledVolLUT));
+    memset(_regs,     0, sizeof(_regs));
+    memset(_volLUT16, 0, sizeof(_volLUT16));
 
     _chA = {0, 1};
     _chB = {0, 1};
@@ -56,41 +52,16 @@ AY3891::AY3891()
 // BEGIN
 // ============================================================================
 void AY3891::begin() {
-    // Calcola LUT scalata: _scaledVolLUT[i] = _volLUT[i] × AY_MASTER_VOLUME / 765
-    // ÷765 = ÷255÷3: normalizza e incorpora la divisione per 3 canali.
-    // Range risultante: 0 … AY_MASTER_VOLUME/3 ≤ 85.
+    // Livello per canale a 16 bit: 255 × 128/3 = 10880, tre canali = 32640.
+    // Il volume d'uscita si regola in PiMSX_config.h (I2S_GAIN_Q8 / PWM_GAIN_Q8).
     for (int i = 0; i < 16; i++) {
-        _scaledVolLUT[i] = (uint8_t)((uint32_t)_volLUT[i] * AY_MASTER_VOLUME / 765);
+        _volLUT16[i] = (uint16_t)((uint32_t)_volLUT[i] * 128u / 3u);
     }
 
     reset();
 
-    gpio_set_function(AY_AUDIO_PIN, GPIO_FUNC_PWM);
-    _pwmSlice = pwm_gpio_to_slice_num(AY_AUDIO_PIN);
-
-    const uint32_t sysClock = clock_get_hz(clk_sys);
-    const uint32_t totalDiv = sysClock / AY_SAMPLE_RATE;
-    const uint     divInt   = totalDiv / 256;
-    const uint     divFrac  = ((totalDiv % 256) * 16) / 256;
-
-    pwm_config cfg = pwm_get_default_config();
-    pwm_config_set_clkdiv_int_frac(&cfg, divInt, divFrac);
-    pwm_config_set_wrap(&cfg, 255);
-    pwm_init(_pwmSlice, &cfg, true);
-    pwm_set_gpio_level(AY_AUDIO_PIN, 0);
-
-    pwm_clear_irq(_pwmSlice);
-    pwm_set_irq_enabled(_pwmSlice, true);
-    irq_set_exclusive_handler(PWM_IRQ_WRAP, _pwmISR);
-    irq_set_priority(PWM_IRQ_WRAP, 0);
-    irq_set_enabled(PWM_IRQ_WRAP, true);
-
-    Serial.printf("[PSG] begin: slice=%u  clkdiv=%u+%u/16  rate≈%lu Hz  "
-                  "vol=%d  buf=%d campioni (%.0f ms)\n",
-                  _pwmSlice, divInt, divFrac,
-                  sysClock / ((divInt * 16 + divFrac) * 16),
-                  AY_MASTER_VOLUME, AY_BUF_SIZE,
-                  (float)AY_BUF_SIZE / AY_SAMPLE_RATE * 1000.0f);
+    Serial.printf("[PSG] begin: %d Hz, clock %lu Hz, uscita " AUDIO_OUT_NAME "\n",
+                  AY_SAMPLE_RATE, (unsigned long)AY_CLOCK_HZ);
 }
 
 // ============================================================================
@@ -118,9 +89,10 @@ void AY3891::reset() {
     _envAttack  = 0;
     _envHolding = false;
     _envVol     = 15;
-    _envLevel   = _scaledVolLUT[15];
+    _envLevel   = _volLUT16[15];
 
     _levelA = _levelB = _levelC = 0;
+    _updatePeriods();
 }
 
 // ============================================================================
@@ -131,28 +103,40 @@ void AY3891::selectRegister(uint8_t reg) {
     _selReg = reg & 0x0F;
 }
 
+void AY3891::_updatePeriods() {
+    _perA = ((uint16_t)(_regs[1] & 0x0F) << 8) | _regs[0];
+    _perB = ((uint16_t)(_regs[3] & 0x0F) << 8) | _regs[2];
+    _perC = ((uint16_t)(_regs[5] & 0x0F) << 8) | _regs[4];
+    _perN = _regs[6] & 0x1F;
+
+    if (_perA == 0) _perA = 1;
+    if (_perB == 0) _perB = 1;
+    if (_perC == 0) _perC = 1;
+    if (_perN == 0) _perN = 1;
+}
+
 void AY3891::writeData(uint8_t value) {
     switch (_selReg) {
-        case 0:  _regs[0] = value;         break;
-        case 1:  _regs[1] = value & 0x0F;  break;
-        case 2:  _regs[2] = value;         break;
-        case 3:  _regs[3] = value & 0x0F;  break;
-        case 4:  _regs[4] = value;         break;
-        case 5:  _regs[5] = value & 0x0F;  break;
-        case 6:  _regs[6] = value & 0x1F;  break;
+        case 0:  _regs[0] = value;         _updatePeriods(); break;
+        case 1:  _regs[1] = value & 0x0F;  _updatePeriods(); break;
+        case 2:  _regs[2] = value;         _updatePeriods(); break;
+        case 3:  _regs[3] = value & 0x0F;  _updatePeriods(); break;
+        case 4:  _regs[4] = value;         _updatePeriods(); break;
+        case 5:  _regs[5] = value & 0x0F;  _updatePeriods(); break;
+        case 6:  _regs[6] = value & 0x1F;  _updatePeriods(); break;
         case 7:  _regs[7] = value;         break;
 
         case 8:
             _regs[8] = value & 0x1F;
-            if (!(_regs[8] & 0x10)) _levelA = _scaledVolLUT[_regs[8] & 0x0F];
+            if (!(_regs[8] & 0x10)) _levelA = _volLUT16[_regs[8] & 0x0F];
             break;
         case 9:
             _regs[9] = value & 0x1F;
-            if (!(_regs[9] & 0x10)) _levelB = _scaledVolLUT[_regs[9] & 0x0F];
+            if (!(_regs[9] & 0x10)) _levelB = _volLUT16[_regs[9] & 0x0F];
             break;
         case 10:
             _regs[10] = value & 0x1F;
-            if (!(_regs[10] & 0x10)) _levelC = _scaledVolLUT[_regs[10] & 0x0F];
+            if (!(_regs[10] & 0x10)) _levelC = _volLUT16[_regs[10] & 0x0F];
             break;
 
         case 11: _regs[11] = value; break;
@@ -169,23 +153,14 @@ void AY3891::writeData(uint8_t value) {
 }
 
 uint8_t AY3891::readData() const {
-    if (_selReg == 14) return _portA;
-    if (_selReg == 15) return _portB;
+    // MSX: il registro 14 e' la porta joystick SELEZIONATA dal bit 6 del reg 15
+    // (0 = connettore 1, 1 = connettore 2); il reg 15 e' un'uscita e si rilegge
+    // com'e' stato scritto (prima restituiva joystick 2 e sporcava le letture-
+    // modifica-scrittura del BIOS).
+    if (_selReg == 14) return (_regs[15] & 0x40) ? _portB : _portA;
+    if (_selReg == 15) return _regs[15];
     if (_selReg > 15)  return 0xFF;
     return _regs[_selReg];
-}
-
-// ============================================================================
-// ISR PWM  –  in RAM, latenza minima
-// ============================================================================
-void __not_in_flash_func(AY3891::_pwmISR)() {
-    pwm_clear_irq(_instance->_pwmSlice);
-    const uint16_t r = _instance->_rIdx;
-    if (r != _instance->_wIdx) {
-        pwm_set_gpio_level(AY_AUDIO_PIN, _instance->_buf[r]);
-        _instance->_rIdx = (uint16_t)((r + 1) & AY_BUF_MASK);
-    }
-    // buffer vuoto → duty cycle invariato (silenzio senza click)
 }
 
 // ============================================================================
@@ -224,7 +199,7 @@ void AY3891::_initEnvelope() {
     _envAttack  = (_regs[13] >> 2) & 1;
     _envHolding = false;
     _envVol     = _envAttack ? 0 : 15;
-    _envLevel   = _scaledVolLUT[_envVol];
+    _envLevel   = _volLUT16[_envVol];
 }
 
 // ============================================================================
@@ -267,76 +242,34 @@ inline void AY3891::_stepEnvelope() {
     }
 
     _envVol   = _envAttack ? _envCounter : (uint8_t)(15 - _envCounter);
-    _envLevel = _scaledVolLUT[_envVol];
+    _envLevel = _volLUT16[_envVol];
 }
 
 // ============================================================================
-// _mixSample  –  3 canali → 1 byte 8-bit
-//
-// _scaledVolLUT incorpora già ÷3: somma diretta, nessuna divisione.
+// _mixSample  –  3 canali → 16 bit unipolare (0 .. ~32640)
 // ============================================================================
-inline uint8_t AY3891::_mixSample() {
+inline uint16_t AY3891::_mixSample() {
     const uint8_t mix = _regs[7];
 
     const uint8_t sigA = ((mix & 0x01) ? 1 : _chA.out) & ((mix & 0x08) ? 1 : _noiseOut);
     const uint8_t sigB = ((mix & 0x02) ? 1 : _chB.out) & ((mix & 0x10) ? 1 : _noiseOut);
     const uint8_t sigC = ((mix & 0x04) ? 1 : _chC.out) & ((mix & 0x20) ? 1 : _noiseOut);
 
-    const uint8_t lvA = sigA ? ((_regs[8]  & 0x10) ? _envLevel : _levelA) : 0;
-    const uint8_t lvB = sigB ? ((_regs[9]  & 0x10) ? _envLevel : _levelB) : 0;
-    const uint8_t lvC = sigC ? ((_regs[10] & 0x10) ? _envLevel : _levelC) : 0;
+    const uint16_t lvA = sigA ? ((_regs[8]  & 0x10) ? _envLevel : _levelA) : 0;
+    const uint16_t lvB = sigB ? ((_regs[9]  & 0x10) ? _envLevel : _levelB) : 0;
+    const uint16_t lvC = sigC ? ((_regs[10] & 0x10) ? _envLevel : _levelC) : 0;
 
-    return (uint8_t)((uint16_t)lvA + lvB + lvC);
+    return (uint16_t)(lvA + lvB + lvC);
 }
 
 // ============================================================================
-// _pushSample
+// renderSample  –  un campione con i registri attuali (chiamata da AudioOut)
 // ============================================================================
-inline void AY3891::_pushSample(uint8_t s) {
-    const uint16_t next = (uint16_t)((_wIdx + 1) & AY_BUF_MASK);
-    if (next != _rIdx) {
-        _buf[_wIdx] = s;
-        _wIdx = next;
-    }
-}
-
-// ============================================================================
-// Riempie il buffer fino a AY_BUF_HIGH_WATER
-//
-// Strategia anti-glitch:
-//   Se il buffer è già >= HIGH_WATER: ritorno immediato (no-op).
-//   Altrimenti: produce campioni uno per uno fino a HIGH_WATER o buffer pieno.
-//
-// Questo permette di chiamare update() SIA una volta per frame (dopo
-// pushFrameToDisplay) SIA nel loop di throttle, rimpiazzando completamente
-// delayMicroseconds(). Il buffer rimane sempre vicino a HIGH_WATER,
-// eliminando gli underrun che causavano i tick periodici.
-//
-// Periodi tono/rumore letti una volta prima del loop (ottimizzazione invariante).
-// ============================================================================
-void AY3891::update() {
-    // Se il buffer è già sufficientemente pieno: niente da fare
-    if (available() >= AY_BUF_HIGH_WATER) return;
-
-    // Periodi: letti una volta, invarianti per questa chiamata
-    uint16_t perA = ((uint16_t)(_regs[1] & 0x0F) << 8) | _regs[0];
-    uint16_t perB = ((uint16_t)(_regs[3] & 0x0F) << 8) | _regs[2];
-    uint16_t perC = ((uint16_t)(_regs[5] & 0x0F) << 8) | _regs[4];
-    uint8_t  perN = _regs[6] & 0x1F;
-
-    if (perA == 0) perA = 1;
-    if (perB == 0) perB = 1;
-    if (perC == 0) perC = 1;
-    if (perN == 0) perN = 1;
-
-    // Produce campioni finché non si raggiunge HIGH_WATER
-    // available() viene riletto ogni iterazione: l'ISR può consumare nel frattempo
-    while (available() < AY_BUF_HIGH_WATER) {
-        _stepTone(_chA, perA);
-        _stepTone(_chB, perB);
-        _stepTone(_chC, perC);
-        _stepNoise(perN);
-        _stepEnvelope();
-        _pushSample(_mixSample());
-    }
+HOT uint16_t AY3891::renderSample() {
+    _stepTone(_chA, _perA);
+    _stepTone(_chB, _perB);
+    _stepTone(_chC, _perC);
+    _stepNoise(_perN);
+    _stepEnvelope();
+    return _mixSample();
 }
