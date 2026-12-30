@@ -111,4 +111,4 @@
 #define AUDIO_CRIT_FRAMES        MS_TO_FRAMES(4)    // sotto = guardrail audio-first
 #define AUDIO_PACE_LINES         8                  // controllo del pacing ogni 8 scanline (~0.5 ms)
 
-#define PROFILE_STATS            1      // statistiche audio sul seriale ogni 300 frame (~5 s)
+#define PROFILE_STATS            0      // statistiche audio sul seriale ogni 300 frame (~5 s)
